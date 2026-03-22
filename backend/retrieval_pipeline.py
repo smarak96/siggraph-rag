@@ -85,7 +85,9 @@ class OpenRouterEmbedder:
             api_key: OpenRouter API key
             model: Embedding model to use
         """
-        pass
+        self.api_key=api_key
+        self.model=model
+        self.base_url="https://openrouter.ai/api/v1"
     
     def embed_query(self, text: str) -> np.ndarray:
         """
@@ -117,8 +119,25 @@ class OpenRouterEmbedder:
         Returns:
             Embedding vector as numpy array
         """
-        pass
-
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json"
+        }
+        payload ={
+            "model":self.model,
+            "input":text
+        }
+        post_response = requests.post(f"{self.base_url}/embeddings",
+                                     headers=headers,
+                                     json=payload)
+        print(post_response)
+        if post_response.status_code!=200:
+            raise Exception(f"Error: {post_response.status_code}, {post_response.text}")
+        response_data = post_response.json()
+        embedding = response_data["data"][0]["embedding"]
+        
+        return np.array(embedding,dtype=np.float32)
+            
 
 class BM25Index:
     """
@@ -146,7 +165,10 @@ class BM25Index:
         Args:
             chunks: List of chunk dictionaries from chunks.json
         """
-        pass
+        self.chunks = chunks
+        self.chunk_id_to_idx = {c["chunk_id"]: i for i, c in enumerate(chunks)}
+        self.tokenized_docs = [self._tokenize(c["text"]) for c in chunks]
+        self.bm25 = BM25Okapi(self.tokenized_docs)
     
     def _tokenize(self, text: str) -> list[str]:
         """
@@ -165,6 +187,10 @@ class BM25Index:
         Returns:
             List of lowercase word tokens
         """
+        text = text.lower()
+        words = re.findall(r"\w+", text)
+        return words
+        
         pass
     
     def search(self, query: str, top_k: int = 50) -> list[tuple[int, float]]:
@@ -189,7 +215,15 @@ class BM25Index:
         Returns:
             List of (chunk_index, score) tuples, sorted by score descending
         """
-        pass
+        query_tokenized = self._tokenize(query)
+        doc_scores = self.bm25.get_scores(query_tokenized)
+        
+        indices = np.argsort(doc_scores)[::-1][:50]
+        aligned_scores = doc_scores[indices]
+        final_list = [(chunk_index,score) for chunk_index,score in zip(indices,aligned_scores) if score!=0]
+        return final_list
+        
+        
 
 
 class RetrievalPipeline:
@@ -233,7 +267,23 @@ class RetrievalPipeline:
         Args:
             config: Optional configuration. If None, loads from environment variables.
         """
-        pass
+        config = RetrievalPipelineConfig(
+               qdrant_url=os.getenv("QDRANT_URL"),
+               qdrant_api_key=os.getenv("QDRANT_API_KEY"),
+               openrouter_api_key=os.getenv("OPENROUTER_API_KEY"),
+               cohere_api_key=os.getenv("COHERE_API_KEY"),
+               chunks_path=os.getenv("CHUNKS_PATH", "./chunks.json"),
+           )
+        if config.qdrant_url =='' or config.qdrant_api_key =='' or config.openrouter_api_key =='':
+            raise Exception("Error: Config not set ")
+        self.qdclient = QdrantClient(url=config.qdrant_url, api_key=config.qdrant_api_key)
+        self.embedder = OpenRouterEmbedder(config.openrouter_api_key)
+        with open(config.chunks_path,"r",encoding="utf-8") as f:
+            self.chunks = json.load(f)["chunks"]
+        
+        self.bm25_index = BM25Index(self.chunks)
+        print("BM25 index built")
+        self.config = config
     
     def semantic_search(self, query: str, top_k: int = 30) -> list[dict]:
         """
@@ -268,7 +318,21 @@ class RetrievalPipeline:
         Returns:
             List of result dicts with chunk_id, score, and payload
         """
-        pass
+        query_embedding = self.embedder.embed_query(query)
+        results = self.qdclient.query_points(
+               collection_name=COLLECTION_NAME,
+               query=query_embedding.tolist(),
+               limit=top_k,
+               with_payload=True
+           ).points
+        return [
+            {
+                "chunk_id": r.payload["chunk_id"],
+                "score": r.score,
+                "payload": r.payload
+            }
+            for r in results
+        ]
     
     def bm25_search(self, query: str, top_k: int = 30) -> list[dict]:
         """
@@ -295,7 +359,15 @@ class RetrievalPipeline:
         Returns:
             List of result dicts with chunk_id, score, and payload
         """
-        pass
+        results = self.bm25_index.search(query, top_k)
+        return [
+            {
+                "chunk_id": self.chunks[idx]["chunk_id"],
+                "score": score,
+                "payload": self.chunks[idx]
+            }
+            for idx, score in results
+        ]
     
     def hybrid_search(self, query: str, semantic_top_k: int = 30, bm25_top_k: int = 30) -> list[dict]:
         """
@@ -340,7 +412,44 @@ class RetrievalPipeline:
         Returns:
             Combined and sorted list of results
         """
-        pass
+        semantic_results = self.semantic_search(query, semantic_top_k)
+        bm25_results = self.bm25_search(query, bm25_top_k)
+        max_semantic = max(r["score"] for r in semantic_results)
+        for r in semantic_results:
+            r["normalized_score"] = r["score"] / max_semantic if max_semantic > 0 else 0
+            
+        max_bm25 = max(r["score"] for r in bm25_results)
+        for r in bm25_results:
+            r["normalized_score"] = r["score"] / max_bm25 if max_bm25 > 0 else 0
+
+        combined = {}
+        for r in semantic_results:
+            cid = r["chunk_id"]
+            sem_score = r.get("normalized_score", 0)
+            combined[cid] = {
+                "chunk_id": cid,
+                "payload": r["payload"],
+                "semantic_score": sem_score,
+                "bm25_score": 0.0,
+                "combined_score": self.config.semantic_weight * sem_score
+            }
+        for r in bm25_results:
+            cid = r["chunk_id"]
+            bm25_score = r.get("normalized_score", 0)
+            if cid in combined:
+                combined[cid]["bm25_score"] = bm25_score
+                combined[cid]["combined_score"] += self.config.bm25_weight * bm25_score
+            else:
+                combined[cid] = {
+                    "chunk_id": cid,
+                    "payload": r["payload"],
+                    "semantic_score": 0.0,
+                    "bm25_score": bm25_score,
+                    "combined_score": self.config.bm25_weight * bm25_score
+                }
+
+        final_results = sorted(combined.values(), key=lambda x: x["combined_score"], reverse=True)
+        return final_results
     
     def rerank(self, query: str, results: list[dict], top_k: int = 10) -> list[dict]:
         """
@@ -379,7 +488,7 @@ class RetrievalPipeline:
         Returns:
             Reranked list of results
         """
-        pass
+        return results[:top_k]
     
     def retrieve(self, query: str, top_k: int = 8) -> list[RetrievalResult]:
         """
@@ -425,8 +534,31 @@ class RetrievalPipeline:
         Returns:
             List of RetrievalResult objects ready for RAG generation
         """
-        pass
-
+        candidates = self.hybrid_search(query)
+        if self.config.use_reranker:
+            reranked = self.rerank(query, candidates, top_k=min(top_k * 2, len(candidates)))
+        else:
+            reranked = candidates
+        final = reranked[:top_k]
+        
+        return [
+            RetrievalResult(
+                chunk_id=r["payload"]["chunk_id"],
+                paper_id=r["payload"]["paper_id"],
+                title=r["payload"]["title"],
+                authors=r["payload"]["authors"],
+                text=r["payload"]["text"],
+                score=r.get("rerank_score", r.get("combined_score", r.get("score", 0))),
+                chunk_type=r["payload"].get("chunk_type", ""),
+                chunk_section=r["payload"].get("chunk_section", ""),
+                pdf_url=r["payload"].get("pdf_url"),
+                github_link=r["payload"].get("github_link"),
+                video_link=r["payload"].get("video_link"),
+                acm_url=r["payload"].get("acm_url"),
+                abstract_url=r["payload"].get("abstract_url"),
+            )
+            for r in final
+        ]
 
 # For testing this file directly
 if __name__ == "__main__":

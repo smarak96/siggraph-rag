@@ -61,13 +61,15 @@ Refined search query:"""
 @dataclass
 class GenerationConfig:
     """Configuration for the RAG generator."""
-    llm_model: str = "openai/gpt-4o"  # Model to use for answer generation
+    llm_model: str = "gpt-3.5-turbo"  # Model to use for answer generation
     temperature: float = 0.1  # Low temperature for factual answers
     max_tokens: int = 2000  # Max length of generated answer
     openrouter_api_key: Optional[str] = None  # Will load from env if not set
     refine_query: bool = True  # Whether to refine queries before retrieval
     refinement_model: str = "openai/gpt-3.5-turbo"  # Cheaper model for refinement
     retrieval_top_k: int = 8  # Number of chunks to retrieve
+    llm_provider: str ="openai"
+    use_reranker: bool =False
 
 
 # =============================================================================
@@ -110,8 +112,12 @@ class RAGGenerator:
             config: Optional configuration object
             retrieval_pipeline: Optional pre-initialized retrieval pipeline
         """
-        pass
-    
+        self.config=config or GenerationConfig()
+        self.retrieval = retrieval_pipeline or RetrievalPipeline()
+        self.openrouter_api_key = self.config.openrouter_api_key or os.getenv("OPENROUTER_API_KEY")
+        if not self.openrouter_api_key:
+            raise ValueError("OPENROUTER_API_KEY has not been set")  
+        self.openrouter_base_url = "https://openrouter.ai/api/v1"      
     def refine_query(self, query: str) -> str:
         """
         Use LLM to improve the search query (optional but helps retrieval).
@@ -147,8 +153,25 @@ class RAGGenerator:
         Returns:
             Refined query (or original if refinement disabled/fails)
         """
-        pass
-    
+        if self.config.refine_query is False:
+            return query
+        refined_query=QUERY_REFINEMENT_PROMPT.format(query=query)
+        headers={"Authorization": f"Bearer {self.openrouter_api_key}", "Content-Type": "application/json"}
+        payload ={
+               "model": self.config.refinement_model,
+               "messages": [{"role": "user", "content": refined_query}],
+               "temperature": 0.3,
+               "max_tokens": 100
+           }
+        post_response = requests.post(f"{self.openrouter_base_url}/chat/completions",
+                                     headers=headers,
+                                     json=payload)        
+        if post_response.status_code!=200:
+            return query
+        response_data = post_response.json()
+        refined = response_data["choices"][0]["message"]["content"].strip()
+        refined_quotes_stripped = refined.strip('"')
+        return refined_quotes_stripped      
     def _format_context(self, results: list[RetrievalResult]) -> str:
         """
         Format retrieved chunks into a context string for the LLM.
@@ -177,7 +200,19 @@ class RAGGenerator:
         Returns:
             Formatted context string
         """
-        pass
+        sources=[]
+        for i, result in enumerate(results, start=1):
+            formatted = f"""--- Source {i} ---
+                Title: {result.title}
+                Authors: {result.authors}
+                Section: {result.chunk_section}
+
+                Content:
+                {result.text}"""
+            sources.append(formatted)
+            
+        return "\n".join(sources) 
+
     
     def _build_sources_metadata(self, results: list[RetrievalResult]) -> list[dict]:
         """
@@ -209,7 +244,19 @@ class RAGGenerator:
         Returns:
             List of unique source metadata dicts
         """
-        pass
+        seen = {}
+        for result in results:
+            if result.title not in seen:
+                seen[result.title] = {
+                    "title": result.title,
+                    "authors": result.authors,
+                    "pdf_url": result.pdf_url,
+                    "github_link": result.github_link,
+                    "video_link": result.video_link,
+                    "acm_url": result.acm_url,
+                    "abstract_url": result.abstract_url,
+                }
+        return list(seen.values())
     
     def _call_llm(self, query: str, context: str) -> str:
         """
@@ -256,7 +303,32 @@ class RAGGenerator:
         Returns:
             Generated answer string
         """
-        pass
+        user_message = f'''Based on the following research paper excerpts, answer this question.
+
+        Question: {query}
+
+        Research Paper Excerpts:
+        {context}
+
+        Remember to cite papers using [Paper Title] format.'''
+        headers = {"Authorization": f"Bearer {self.openrouter_api_key}", "Content-Type": "application/json"}
+        payload = {
+               "model": self.config.llm_model,
+               "messages": [
+                   {"role": "system", "content": SYSTEM_PROMPT},
+                   {"role": "user", "content": user_message}
+               ],
+               "temperature": self.config.temperature,
+               "max_tokens": self.config.max_tokens
+           }
+        post_response = requests.post(f"{self.openrouter_base_url}/chat/completions",
+                                     headers=headers,
+                                     json=payload)
+        if post_response.status_code!=200:
+            raise Exception(f"Error: {post_response.status_code}, {post_response.text}")
+        response_data = post_response.json()
+        answer = response_data["choices"][0]["message"]["content"]
+        return answer
     
     def generate(self, query: str, top_k: Optional[int] = None, return_sources: bool = True) -> dict:
         """
@@ -297,8 +369,25 @@ class RAGGenerator:
         Returns:
             Dict with query, refined_query, answer, and sources
         """
-        pass
-
+        refined_query = self.refine_query(query)
+        retrieval_pipeline =RetrievalPipeline()
+        relevant_chunks = retrieval_pipeline.retrieve(refined_query, top_k=5)
+        if not relevant_chunks:
+            return {
+                "query": query,
+                "refined_query": refined,
+                "answer": "I couldn't find any relevant papers to answer this question.",
+                "sources": []
+            }
+        formatted_context = self._format_context(relevant_chunks)
+        llm_answer = self._call_llm(refined_query,formatted_context)
+        response = {
+               "query": query,
+               "refined_query": refined_query,
+               "answer": llm_answer,
+               "sources": self._build_sources_metadata(relevant_chunks) if return_sources else []
+           }
+        return response
 
 # =============================================================================
 # CLI FOR TESTING
